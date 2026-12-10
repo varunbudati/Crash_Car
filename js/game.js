@@ -7,6 +7,7 @@ const scoreElement = document.getElementById('score');
 const totalScoreElement = document.getElementById('totalScore'); // New total score element
 const levelElement = document.getElementById('level');
 const lanesElement = document.getElementById('lanes');
+const highScoreElement = document.getElementById('highScore');
 const controlTypeRadios = document.querySelectorAll('input[name="controlType"]');
 
 // Powerup elements
@@ -32,7 +33,19 @@ let animationId;
 let roadSpeed = 5;
 let obstacleSpeed = 5;
 let spawnRate = 0.02; // Chance of spawning an obstacle each frame
-let lastFrameTime = 0;
+let lastFrameTime = null;
+let step = 1; // Frame scale: 1 at 60 Hz, motion per frame is multiplied by this
+let levelUpTimer = 0; // Milliseconds left on the level-up overlay
+let levelUpLanesAdded = false;
+const LEVEL_UP_DURATION = 1500;
+const MAX_FRAME_MS = 50; // Clamp long frames (for example after a tab switch)
+const HIGH_SCORE_KEY = 'crashcar.highScore';
+let highScore = 0;
+try {
+    highScore = parseInt(localStorage.getItem(HIGH_SCORE_KEY), 10) || 0;
+} catch (e) {
+    highScore = 0;
+}
 let numLanes = 3; // Starting number of lanes
 let controlType = 'keyboard'; // Default control type
 let mouseX = 0;
@@ -289,6 +302,8 @@ function startGame() {
         score = 0;
         
         level = 1;
+        levelUpTimer = 0;
+        lastFrameTime = null;
         roadSpeed = 5;
         obstacleSpeed = 5;
         spawnRate = 0.02;
@@ -340,8 +355,14 @@ function restartGame() {
 
 function gameLoop(timestamp) {
     // Calculate delta time for frame-rate independent movement
-    const deltaTime = timestamp - lastFrameTime || 0;
+    let deltaTime = lastFrameTime === null ? 1000 / 60 : timestamp - lastFrameTime;
     lastFrameTime = timestamp;
+    if (!(deltaTime > 0)) deltaTime = 0;
+    deltaTime = Math.min(deltaTime, MAX_FRAME_MS);
+    const levelUpActive = levelUpTimer > 0;
+    // While the level-up overlay is showing, the world is frozen: step 0 redraws
+    // everything in place and nothing moves, spawns or collides.
+    step = levelUpActive ? 0 : deltaTime / 1000 * 60;
     
     if (gameRunning && !gameOver) {
         // Clear canvas
@@ -351,7 +372,7 @@ function gameLoop(timestamp) {
         updateRoad();
         
         // Update powerups duration
-        updatePowerupsDuration(deltaTime);
+        if (!levelUpActive) updatePowerupsDuration(deltaTime);
         
         // Update car position based on control type
         if (controlType === 'keyboard') {
@@ -367,12 +388,21 @@ function gameLoop(timestamp) {
         updatePointItems(deltaTime);
         
         // Occasionally spawn point items
-        if (Math.random() < 0.005) {
+        if (!levelUpActive && Math.random() < spawnChance(0.005)) {
             spawnPointItem();
         }
         
         // Check for collisions
-        checkCollisions();
+        if (!levelUpActive) checkCollisions();
+        
+        // Level up when the score passes the next threshold
+        if (!levelUpActive && !gameOver) checkLevelUp();
+        
+        // Draw the level-up overlay on every frame it is active
+        if (levelUpTimer > 0) {
+            drawLevelUp();
+            levelUpTimer = Math.max(0, levelUpTimer - deltaTime);
+        }
         
         // Draw mouse cursor if in mouse mode
         if (controlType === 'mouse' && mouseCursor.visible) {
@@ -384,6 +414,11 @@ function gameLoop(timestamp) {
     } else if (gameOver) {
         showGameOver();
     }
+}
+
+// Chance to spawn this frame, scaled so the rate per second does not depend on frame rate
+function spawnChance(p) {
+    return 1 - Math.pow(1 - p, step);
 }
 
 function updatePowerupsDuration(deltaTime) {
@@ -431,7 +466,7 @@ function updateRoad() {
     ctx.lineWidth = 5;
     ctx.setLineDash([40, 30]);
     
-    roadOffset = (roadOffset + roadSpeed) % 70; // Move the road lines
+    roadOffset = (roadOffset + roadSpeed * step) % 70; // Move the road lines
     
     // Draw lane dividers based on the current number of lanes
     for (let i = 1; i < numLanes; i++) {
@@ -449,19 +484,19 @@ function updateRoad() {
 function updateCarPositionKeyboard() {
     // Update car position based on key states
     if (keys.ArrowLeft && car.x > 0) {
-        car.x -= car.speed;
+        car.x -= car.speed * step;
     }
     
     if (keys.ArrowRight && car.x < canvas.width - car.width) {
-        car.x += car.speed;
+        car.x += car.speed * step;
     }
     
     if (keys.ArrowUp && car.y > 0) {
-        car.y -= car.speed;
+        car.y -= car.speed * step;
     }
     
     if (keys.ArrowDown && car.y < canvas.height - car.height) {
-        car.y += car.speed;
+        car.y += car.speed * step;
     }
     
     // Draw car
@@ -474,7 +509,7 @@ function updateCarPositionMouse() {
     const targetY = mouseY - (car.height / 2);
     
     // Apply smooth movement towards mouse position
-    const easing = 0.1; // Lower for slower, smoother movement
+    const easing = 1 - Math.pow(1 - 0.1, step); // Lower for slower, smoother movement
     
     car.x += (targetX - car.x) * easing;
     car.y += (targetY - car.y) * easing;
@@ -569,15 +604,16 @@ function updatePointItems(deltaTime) {
             if (distance < powerups.magnet.range) {
                 // Move towards car with stronger attraction as it gets closer
                 const attractionStrength = 1 - (distance / powerups.magnet.range);
-                item.x += dx * 0.1 * attractionStrength;
-                item.y += dy * 0.1 * attractionStrength;
+                const pull = 1 - Math.pow(1 - 0.1 * attractionStrength, step);
+                item.x += dx * pull;
+                item.y += dy * pull;
             } else {
                 // Normal downward movement
-                item.y += item.speed;
+                item.y += item.speed * step;
             }
         } else {
             // Normal downward movement
-            item.y += item.speed;
+            item.y += item.speed * step;
         }
         
         // Draw point item (coin)
@@ -622,7 +658,7 @@ function updatePointItems(deltaTime) {
 
 function updateObstacles(deltaTime) {
     // Spawn new obstacles
-    if (Math.random() < spawnRate) {
+    if (Math.random() < spawnChance(spawnRate)) {
         // Random x position across the entire road instead of fixed lanes
         const obstacleWidth = 50;
         const obstacleX = Math.random() * (canvas.width - obstacleWidth);
@@ -638,7 +674,7 @@ function updateObstacles(deltaTime) {
     
     // Update and draw obstacles
     for (let i = 0; i < obstacles.length; i++) {
-        obstacles[i].y += obstacleSpeed;
+        obstacles[i].y += obstacleSpeed * step;
         
         // Draw obstacle
         ctx.fillStyle = obstacles[i].color;
@@ -652,12 +688,22 @@ function updateObstacles(deltaTime) {
             totalScore += 10;
             scoreElement.textContent = score;
             totalScoreElement.textContent = totalScore; // Update total score element
-            
-            // Increase difficulty as score increases
-            if (score % 100 === 0) {
-                increaseLevel();
-            }
         }
+    }
+}
+
+// Raise the level for every 100 points reached, even if several were passed at once
+function checkLevelUp() {
+    let leveled = false;
+    levelUpLanesAdded = false;
+    while (score >= level * 100) {
+        increaseLevel();
+        leveled = true;
+    }
+    if (leveled) {
+        levelUpTimer = LEVEL_UP_DURATION;
+    } else {
+        levelUpLanesAdded = false;
     }
 }
 
@@ -665,16 +711,18 @@ function increaseLevel() {
     level++;
     levelElement.textContent = level;
     
-    // Increase game difficulty
-    if (obstacleSpeed < 15) {
-        obstacleSpeed += 0.5;
+    // Increase game difficulty. While slow motion is active the stored original
+    // speed is the real base speed, so raise that and re-apply the slow factor.
+    const slow = powerups.slowMotion.active;
+    const baseSpeed = slow ? powerups.slowMotion.originalSpeed : obstacleSpeed;
+    if (baseSpeed < 15) {
+        const newBase = baseSpeed + 0.5;
         roadSpeed += 0.5;
-        
-        // If slow motion is active, adjust the speed
-        if (powerups.slowMotion.active) {
-            obstacleSpeed = powerups.slowMotion.originalSpeed * powerups.slowMotion.speedFactor;
+        if (slow) {
+            powerups.slowMotion.originalSpeed = newBase;
+            obstacleSpeed = newBase * powerups.slowMotion.speedFactor;
         } else {
-            powerups.slowMotion.originalSpeed = obstacleSpeed;
+            obstacleSpeed = newBase;
         }
     }
     
@@ -688,17 +736,11 @@ function increaseLevel() {
         numLanes++;
         laneWidth = canvas.width / numLanes;
         lanesElement.textContent = numLanes;
+        levelUpLanesAdded = true;
     }
-    
-    // Display level up message
-    showLevelUp();
 }
 
-function showLevelUp() {
-    // Save current game state
-    const tempObstacles = [...obstacles];
-    obstacles = [];
-    
+function drawLevelUp() {
     ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     
@@ -710,15 +752,10 @@ function showLevelUp() {
     ctx.font = '28px Arial';
     ctx.fillText(`Level ${level}`, canvas.width / 2, canvas.height / 2 + 20);
     
-    if (level % 3 === 0 && numLanes <= 6) {
+    if (levelUpLanesAdded) {
         ctx.font = '24px Arial';
         ctx.fillText(`New lane added! Lanes: ${numLanes}`, canvas.width / 2, canvas.height / 2 + 60);
     }
-    
-    // Show message temporarily
-    setTimeout(() => {
-        obstacles = tempObstacles;
-    }, 1500);
 }
 
 function checkCollisions() {
@@ -769,11 +806,25 @@ function showShieldBreakEffect(x, y) {
     ctx.fill();
 }
 
+function updateHighScoreDisplay() {
+    highScoreElement.textContent = highScore;
+}
+
 function updateScore() {
     scoreElement.textContent = score;
 }
 
 function showGameOver() {
+    if (score > highScore) {
+        highScore = score;
+        try {
+            localStorage.setItem(HIGH_SCORE_KEY, String(highScore));
+        } catch (e) {
+            // Storage may be unavailable; the game still works without it
+        }
+        updateHighScoreDisplay();
+    }
+    
     ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     
@@ -785,6 +836,7 @@ function showGameOver() {
     ctx.font = '28px Arial';
     ctx.fillText(`Score: ${score}`, canvas.width / 2, canvas.height / 2 + 20);
     ctx.fillText(`Level: ${level}`, canvas.width / 2, canvas.height / 2 + 60);
+    ctx.fillText(`High Score: ${highScore}`, canvas.width / 2, canvas.height / 2 + 140);
     
     // Show total accumulated score
     ctx.font = '20px Arial';
@@ -825,6 +877,8 @@ function init() {
     shieldCountElement.textContent = powerups.shield.count;
     slowMotionCountElement.textContent = powerups.slowMotion.count;
     magnetCountElement.textContent = powerups.magnet.count;
+    
+    updateHighScoreDisplay();
     
     // Display total score for purchasing
     totalScoreElement.textContent = totalScore; // Update total score element
