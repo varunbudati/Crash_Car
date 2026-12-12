@@ -2,6 +2,8 @@
 
 A fast-paced 2D browser-based car racing game where you dodge obstacles, collect points, and use special powerups to survive as long as possible.
 
+Play it in your browser at [varunbudati.com/projects/crash-car](https://varunbudati.com/projects/crash-car).
+
 ![NVIDIA_Overlay_7eRSC2l8lE](https://github.com/user-attachments/assets/962313a0-f482-4f10-8ee2-ec9cd290d70e)
 
 
